@@ -3,8 +3,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { format, parseISO } from "date-fns";
 import { es } from "date-fns/locale";
-import { CalendarPlus, Check, CircleX, Clock, Eye, MessageSquare, Pencil, Plus, Search, Trash2, TriangleAlert, Undo2, X } from "lucide-react";
+import { CalendarPlus, Check, CircleX, Clock, Download, Eye, FileSpreadsheet, FileText, MessageSquare, Pencil, Plus, Search, Trash2, TriangleAlert, Undo2, X } from "lucide-react";
 import { PanelHistorial } from "./HistoryView";
+import { MenuTabla } from "./MenuTabla";
+import { descargarExcel, descargarPdf } from "../lib/exportarTabla";
 import { historialSolicitudExistente, type ConsultarHistorial } from "../lib/historial";
 import { Select } from "./Select";
 import { separarUrgencia } from "../lib/urgente";
@@ -60,6 +62,15 @@ const NOMBRE_ETAPA: Record<EtapaAccionable, string> = {
   rrhh: "RRHH",
   jefe_inmediato: "Jefe inmediato",
   mesa_directiva: "Mesa Directiva",
+};
+
+const ETIQUETA_FILTRO_ESTADO: Record<string, string> = {
+  planeada: "Planeada",
+  pendiente: "Pendiente",
+  aprobada: "Aprobada",
+  rechazada: "Rechazada",
+  cancelada: "Cancelada",
+  edicion: "Con edición solicitada",
 };
 
 const solicitudInicial: SolicitudFormulario = { empleadoId: "", fechaInicio: "", fechaFin: "", fechaReintegro: "", comentarios: "" };
@@ -327,6 +338,8 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
   const [edicionActiva, setEdicionActiva] = useState<{ solicitud: SolicitudAusencia; edicion?: EdicionSolicitud } | null>(null);
   const [cancelacionActiva, setCancelacionActiva] = useState<SolicitudAusencia | null>(null);
   const [eliminacionActiva, setEliminacionActiva] = useState<SolicitudAusencia | null>(null);
+  const [exportando, setExportando] = useState<"excel" | "pdf" | null>(null);
+  const [errorExportacion, setErrorExportacion] = useState<string | null>(null);
 
   const edicionPendienteDe = (solicitudId: string) => datos.ediciones.find((item) => item.solicitudId === solicitudId && item.estado === "pendiente");
   const visibles = useMemo(() => solicitudesVisibles(perfil, datos.solicitudes, datos.empleados), [datos.empleados, datos.solicitudes, perfil]);
@@ -408,21 +421,84 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
     return correcto;
   };
 
+  // Exporta lo mismo que muestra la tabla: las solicitudes que el rol puede
+  // ver, con el filtro de estado y la búsqueda aplicados.
+  const exportar = async (formato: "excel" | "pdf") => {
+    const fecha = (valor?: string) => (valor ? format(parseISO(valor), "dd/MM/yyyy") : "");
+    const tabla = {
+      titulo: "Solicitudes de vacaciones",
+      subtitulo: [
+        `${solicitudes.length} ${solicitudes.length === 1 ? "solicitud" : "solicitudes"}`,
+        estado ? `Estado: ${ETIQUETA_FILTRO_ESTADO[estado].toLowerCase()}` : "",
+        busqueda.trim() ? `Búsqueda: «${busqueda.trim()}»` : "",
+        `Generado el ${format(new Date(), "d 'de' MMMM yyyy, HH:mm", { locale: es })}`,
+      ].filter(Boolean).join(" · "),
+      encabezados: ["Número", "Empleado", "Fecha de solicitud", "Inicio", "Fin", "Reintegro", "Días solicitados", "Días tomados", "Estado", "Urgente", "Comentarios", "Observaciones"],
+      filas: solicitudes.map((solicitud) => {
+        const empleado = empleadoDe(solicitud);
+        const { urgente, texto } = separarUrgencia(solicitud.comentarios);
+        const estadoVisible = textoEstado(solicitud);
+        const edicion = edicionPendienteDe(solicitud.id);
+        return [
+          empleado?.numeroEmpleado,
+          solicitud.nombreEmpleado,
+          fecha(solicitud.fechaSolicitud),
+          fecha(solicitud.fechaInicio),
+          fecha(solicitud.fechaFin),
+          fecha(solicitud.fechaReintegro),
+          solicitud.dias,
+          empleado?.saldo.diasTomados ?? 0,
+          estadoVisible.charAt(0).toUpperCase() + estadoVisible.slice(1),
+          urgente ? "Sí" : "No",
+          texto,
+          [
+            solicitud.cancelacion ? `Días cancelados y reintegrados: ${solicitud.cancelacion.motivo}` : "",
+            edicion ? `Edición solicitada: ${fecha(edicion.propuesta.fechaInicio)} a ${fecha(edicion.propuesta.fechaFin)}` : "",
+          ].filter(Boolean).join(" · "),
+        ];
+      }),
+    };
+    setExportando(formato);
+    setErrorExportacion(null);
+    try {
+      const nombreArchivo = `solicitudes-vacaciones_${format(new Date(), "yyyy-MM-dd")}`;
+      if (formato === "excel") descargarExcel(tabla, nombreArchivo);
+      else await descargarPdf(tabla, nombreArchivo);
+    } catch {
+      setErrorExportacion(`No fue posible generar el ${formato === "excel" ? "archivo de Excel" : "PDF"}. Inténtalo de nuevo.`);
+    } finally {
+      setExportando(null);
+    }
+  };
+
   return (
     <div className="page-stack">
       <section className="page-title-row">
         <div><span className="eyebrow">Control de ausencias</span><h1>Solicitudes</h1><p>RRHH → Jefe inmediato → Mesa Directiva: flujo de aprobación de vacaciones.</p></div>
         {onCreate && <button className="primary-button" type="button" disabled={sinEmpleadoVinculado} onClick={() => setFormulario({ ...solicitudInicial, empleadoId: esAutoservicio ? perfil?.empleadoId ?? "" : "" })} title={sinEmpleadoVinculado ? "Tu cuenta no está vinculada a un empleado; contacta a RRHH o Administración" : "Nueva solicitud"}><Plus size={17} />Nueva solicitud</button>}
       </section>
-      <section className="content-card table-card">
+      <section className="content-card table-card requests-card">
         <header className="table-toolbar request-toolbar">
           {/* Buscar por empleado no aporta nada cuando el usuario solo ve sus
               propias solicitudes (o, si es jefe inmediato, las de un puñado
               de reportes directos). */}
           {!esAutoservicio && <div className="search-field"><Search size={17} /><input value={busqueda} onChange={(e) => setBusqueda(e.target.value)} placeholder="Buscar empleado" /></div>}
-          <label className="compact-select"><span>Estado</span><Select value={estado} onChange={setEstado}><option value="">Todos</option><option value="planeada">Planeada</option><option value="pendiente">Pendiente</option><option value="aprobada">Aprobada</option><option value="rechazada">Rechazada</option><option value="cancelada">Cancelada</option><option value="edicion">Con edición solicitada</option></Select></label>
+          <label className="compact-select"><span>Estado</span><Select value={estado} onChange={setEstado}><option value="">Todos</option>{Object.entries(ETIQUETA_FILTRO_ESTADO).map(([valor, etiqueta]) => <option value={valor} key={valor}>{etiqueta}</option>)}</Select></label>
           {edicionesPorAtender > 0 && <button className="secondary-button" type="button" onClick={() => setEstado("edicion")} title="Ver las solicitudes con edición pendiente"><Pencil size={15} />{edicionesPorAtender} {edicionesPorAtender === 1 ? "edición por atender" : "ediciones por atender"}</button>}
+          <div className="table-tools">
+            <MenuTabla
+              icono={exportando ? <span className="table-tool-spinner" aria-hidden="true" /> : <Download size={19} />}
+              etiqueta={exportando ? "Generando archivo…" : "Descargar solicitudes"}
+              titulo={`Descargar ${solicitudes.length} ${solicitudes.length === 1 ? "solicitud" : "solicitudes"}`}
+              deshabilitado={Boolean(exportando) || solicitudes.length === 0}
+              opciones={[
+                { id: "excel", etiqueta: "Excel (.xlsx)", descripcion: "Hoja de cálculo con filtros", icono: <FileSpreadsheet size={18} />, onSelect: () => void exportar("excel") },
+                { id: "pdf", etiqueta: "PDF (.pdf)", descripcion: "Documento listo para imprimir", icono: <FileText size={18} />, onSelect: () => void exportar("pdf") },
+              ]}
+            />
+          </div>
         </header>
+        {errorExportacion && <p className="inline-alert error people-export-error" role="alert">{errorExportacion}</p>}
         <div className="responsive-table-wrap">
           <table className="data-table request-table">
             <thead><tr><th>Empleado</th><th>Fecha de solicitud</th><th>Periodo</th><th>Días solicitados</th><th>Días tomados</th><th>Estado</th><th className="th-flex">Comentarios</th><th>Acciones</th></tr></thead>

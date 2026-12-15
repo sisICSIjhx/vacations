@@ -572,8 +572,9 @@ p { color: var(--muted); line-height: 1.55; }
 .period-chip .arrow { color: var(--faint); font-weight: 400; }
 /* Tabla de Personal: barra de herramientas, menús y filas inspiradas en «Data Table Components». */
 /* overflow visible deja salir los menús; min-width 0 conserva el ancho que antes daba overflow hidden. */
-.people-card { overflow: visible; min-width: 0; }
-.people-card .responsive-table-wrap { border-radius: 0 0 var(--radius-md) var(--radius-md); }
+.people-card, .requests-card { overflow: visible; min-width: 0; }
+.people-card .responsive-table-wrap, .requests-card .responsive-table-wrap { border-radius: 0 0 var(--radius-md) var(--radius-md); }
+.request-toolbar > .table-tools { flex: 0 0 auto; margin-left: auto; }
 .people-toolbar { flex-wrap: wrap; padding: 14px 16px; }
 .people-toolbar-left, .people-toolbar-right { display: flex; align-items: center; gap: 16px; min-width: 0; }
 .people-toolbar-right { margin-left: auto; }
@@ -750,6 +751,7 @@ p { color: var(--muted); line-height: 1.55; }
   .welcome-strip { flex-direction: column; align-items: flex-start; }
   .request-toolbar { align-items: stretch; flex-direction: column; }
   .request-toolbar > div { width: 100%; }
+  .request-toolbar > .table-tools { width: auto; align-self: flex-end; padding-left: 0; border-left: 0; }
   .compact-select { min-width: 120px; }
   .form-grid.three-columns { grid-template-columns: 1fr 1fr; }
 }
