@@ -11,6 +11,7 @@ import { consultarHistorialRemoto } from "../lib/consultarHistorial";
 import { cambioSaldo, validarAjusteSaldo } from "../lib/ajusteSaldo";
 import { mensajeUsoDerecho, usoDiasPorDerecho } from "../lib/proyeccionSaldo";
 import { destinoEdicion, type ResultadoEdicion } from "../lib/edicionDirecta";
+import { leerPaginado } from "../lib/leerPaginado";
 import type {
   Catalogo,
   DatosVacaciones,
@@ -121,19 +122,12 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
     const hasta = `${anio}-12-31`;
     // Las solicitudes no dependen del año del calendario: RRHH y Mesa Directiva
     // deben ver también las de años siguientes (p. ej. 2027) para revisarlas.
-    // La vista trae una fila por día y PostgREST corta cada respuesta en su
-    // límite de filas, así que se lee por páginas hasta agotar los resultados.
-    const leerDiasSolicitudes = async () => {
-      const filas: Record<string, unknown>[] = [];
-      for (;;) {
-        const { data, error: errorPagina } = await db.from("v_dias_solicitud_calendario").select("*")
-          .order("solicitud_ausencia_id").order("fecha_calendario")
-          .range(filas.length, filas.length + 999);
-        if (errorPagina) return { data: null, error: errorPagina };
-        if (!data?.length) return { data: filas, error: null };
-        filas.push(...data);
-      }
-    };
+    // La vista trae una fila por día: sin paginar, el límite de 1000 filas
+    // dejaba fuera solicitudes (las aprobadas, reescritas al final de la tabla).
+    const leerDiasSolicitudes = () => leerPaginado<Record<string, unknown>, { message: string }>((inicio, fin) =>
+      db.from("v_dias_solicitud_calendario").select("*")
+        .order("solicitud_ausencia_id").order("fecha_calendario")
+        .range(inicio, fin));
 
     const [
       empleadosResultado,
