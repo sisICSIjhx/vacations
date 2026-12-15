@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { format, parseISO } from "date-fns";
 import { es } from "date-fns/locale";
 import { BadgeCheck, Check, ChevronLeft, ChevronRight, Copy, Download, Eye, FileSpreadsheet, FileText, Funnel, KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2, UserCheck, UserX, X } from "lucide-react";
@@ -12,6 +12,7 @@ import { descargarExcel, descargarPdf } from "../lib/exportarTabla";
 import { DIAS_SEMANA } from "../lib/diaHabil";
 import { aniversarioEnAnio, antiguedadEnAnio, diasOtorgadosAl, diasPorDerechoEnAnio } from "../lib/antiguedad";
 import { cambioSaldo, valoresSaldo } from "../lib/ajusteSaldo";
+import { CampoMotivo } from "./CampoMotivo";
 import type { DatosVacaciones, Empleado, EmpleadoFormulario, RolUsuario } from "../types";
 
 const ETIQUETA_ROL: Record<RolUsuario, string> = {
@@ -484,10 +485,13 @@ export function EmployeesView({ datos, anio, actualizando, onSave, onToggleEstad
   }, [mostrarAccesos]);
   useEffect(() => { cargarAccesos(); }, [cargarAccesos]);
 
+  const [motivoPendiente, setMotivoPendiente] = useState(false);
+  const motivoAjusteRef = useRef<HTMLElement>(null);
   const guardar = async (evento: React.FormEvent) => {
     evento.preventDefault();
     if (!formulario) return;
-    if (cambioSaldo(formulario) && !formulario.motivoAjuste?.trim()) return;
+    // Sin motivo no se deshabilita el botón: se señala el campo que falta.
+    if (cambioSaldo(formulario) && !formulario.motivoAjuste?.trim()) { setMotivoPendiente(true); motivoAjusteRef.current?.focus(); return; }
     const correcto = await onSave({ ...formulario, curp: formulario.curp.toUpperCase() });
     if (correcto) setFormulario(null);
   };
@@ -510,7 +514,7 @@ export function EmployeesView({ datos, anio, actualizando, onSave, onToggleEstad
     <div className="page-stack">
       <section className="page-title-row">
         <div><span className="eyebrow">Administración</span><h1>Personal</h1><p>Expediente, asignación y saldo vacacional del equipo.</p></div>
-        {!soloSaldo && <button className="primary-button" type="button" onClick={() => setFormulario({ ...formularioVacio })} title="Alta de empleado"><Plus size={17} />Alta de empleado</button>}
+        {!soloSaldo && <button className="primary-button" type="button" onClick={() => { setMotivoPendiente(false); setFormulario({ ...formularioVacio }); }} title="Alta de empleado"><Plus size={17} />Alta de empleado</button>}
       </section>
 
       <section className="content-card table-card people-card">
@@ -582,7 +586,7 @@ export function EmployeesView({ datos, anio, actualizando, onSave, onToggleEstad
                   <td>
                     <div className="row-actions">
                       {mostrarAccesos && <button className="icon-button subtle" type="button" onClick={() => setGestionAcceso(empleado)} aria-label={`Gestionar acceso de ${empleado.nombre}`} title="Gestionar acceso"><KeyRound size={16} /></button>}
-                      <button className="icon-button subtle" type="button" disabled={actualizando || (soloSaldo && empleado.saldo.registrado === false)} onClick={() => setFormulario(desdeEmpleado(empleado))} aria-label={`${soloSaldo ? "Ajustar saldo de" : "Editar"} ${empleado.nombre}`} title={`${soloSaldo ? "Ajustar saldo de" : "Editar"} ${empleado.nombre}`}><Pencil size={16} /></button>
+                      <button className="icon-button subtle" type="button" disabled={actualizando || (soloSaldo && empleado.saldo.registrado === false)} onClick={() => { setMotivoPendiente(false); setFormulario(desdeEmpleado(empleado)); }} aria-label={`${soloSaldo ? "Ajustar saldo de" : "Editar"} ${empleado.nombre}`} title={`${soloSaldo ? "Ajustar saldo de" : "Editar"} ${empleado.nombre}`}><Pencil size={16} /></button>
                       {!soloSaldo && <button className="icon-button subtle" type="button" disabled={actualizando} onClick={() => alternarEstado(empleado)} aria-label={empleado.estado === "activo" ? `Dar de baja a ${empleado.nombre}` : `Reactivar a ${empleado.nombre}`} title={empleado.estado === "activo" ? `Dar de baja a ${empleado.nombre}` : `Reactivar a ${empleado.nombre}`}>{empleado.estado === "activo" ? <UserX size={16} /> : <UserCheck size={16} />}</button>}
                       {onDelete && <button className="icon-button subtle danger" type="button" disabled={actualizando} onClick={() => eliminar(empleado)} aria-label={`Eliminar ${empleado.nombre}`} title={`Eliminar ${empleado.nombre}`}><Trash2 size={16} /></button>}
                     </div>
@@ -633,12 +637,11 @@ export function EmployeesView({ datos, anio, actualizando, onSave, onToggleEstad
                   Disponibles: {formulario.saldoAnterior!.diasDisponibles} → {formulario.diasDisponibles} días
                   {" · "}Cambio: {formulario.diasDisponibles - formulario.saldoAnterior!.diasDisponibles > 0 ? "+" : ""}{formulario.diasDisponibles - formulario.saldoAnterior!.diasDisponibles} días.
                 </p>
-                <label><span>Motivo del ajuste *</span><textarea required maxLength={2000} rows={3} value={formulario.motivoAjuste ?? ""} onChange={e => actualizar("motivoAjuste", e.target.value)} placeholder="Ejemplo: Descuento de 4 días por ausencias, solicitado por el empleado." aria-describedby="balance-reason-help" /></label>
-                <p id="balance-reason-help" className="employee-balance-help">Obligatorio al aumentar o disminuir días. El motivo, tu usuario y la fecha quedarán registrados en el historial.</p>
+                <CampoMotivo etiqueta="Motivo del ajuste" maxLength={2000} ayuda="Obligatorio al aumentar o disminuir días; queda en el historial con tu usuario y la fecha. Ejemplo: descuento de 4 días por ausencias, solicitado por el empleado." valor={formulario.motivoAjuste ?? ""} invalido={motivoPendiente && !formulario.motivoAjuste?.trim()} campoRef={motivoAjusteRef} onChange={(valor) => actualizar("motivoAjuste", valor)} />
               </div>}
             </section>
             {error && <p className="inline-alert error" role="alert">{error}</p>}
-            <footer><button className="secondary-button" type="button" onClick={() => setFormulario(null)} title="Cancelar">Cancelar</button><button className="primary-button" type="submit" disabled={actualizando || (cambioSaldo(formulario) && !formulario.motivoAjuste?.trim())} title={actualizando ? "Guardando…" : soloSaldo ? "Guardar ajuste" : "Guardar empleado"}>{actualizando ? "Guardando…" : soloSaldo ? "Guardar ajuste" : "Guardar empleado"}</button></footer>
+            <footer><button className="secondary-button" type="button" onClick={() => setFormulario(null)} title="Cancelar">Cancelar</button><button className="primary-button" type="submit" disabled={actualizando} title={actualizando ? "Guardando…" : soloSaldo ? "Guardar ajuste" : "Guardar empleado"}>{actualizando ? "Guardando…" : soloSaldo ? "Guardar ajuste" : "Guardar empleado"}</button></footer>
           </form>
         </div>
       )}

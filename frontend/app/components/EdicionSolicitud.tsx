@@ -3,9 +3,11 @@
 import { useRef, useState } from "react";
 import { format, parseISO } from "date-fns";
 import { es } from "date-fns/locale";
-import { Circle, CircleCheck, CircleX, Pencil, Trash2, X } from "lucide-react";
+import { ArrowRight, CircleCheck, CircleX, Clock, Pencil, Trash2, X } from "lucide-react";
+import { CampoMotivo, Requisitos } from "./CampoMotivo";
 import { diasVacaciones, siguienteDiaHabil } from "../lib/diaHabil";
 import { separarUrgencia } from "../lib/urgente";
+import { destinoEdicion, type ResultadoEdicion } from "../lib/edicionDirecta";
 import type { DiaFestivo, EdicionSolicitud, Empleado, PeriodoEdicion, SolicitudAusencia, SolicitudFormulario } from "../types";
 
 // Flujo de edicion (017): el empleado pide el cambio con su motivo y el
@@ -49,60 +51,33 @@ function faltaEnPeriodo(periodo: Periodo): string | null {
   return null;
 }
 
-// Lo que hace falta para enviar, a la vista desde que se abre el modal. Antes el
-// botón quedaba gris sin explicación mientras el motivo estaba vacío y parecía
-// que las fechas no se podían editar.
-function Requisitos({ items, resaltar }: { items: { listo: boolean; texto: string }[]; resaltar: boolean }) {
-  const incompleto = items.some((item) => !item.listo);
-  return (
-    <ul className={`requisitos-envio${resaltar && incompleto ? " resaltar" : ""}`} aria-label="Requisitos para enviar" aria-live="polite">
-      {items.map((item) => (
-        <li key={item.texto} className={item.listo ? "listo" : "falta"}>{item.listo ? <CircleCheck size={15} aria-hidden /> : <Circle size={15} aria-hidden />}<span>{item.listo ? "" : "Falta: "}{item.texto}</span></li>
-      ))}
-    </ul>
-  );
-}
-
-function CampoMotivo({ etiqueta, ayuda, valor, invalido, referencia, onChange }: {
-  etiqueta: string;
-  ayuda: string;
-  valor: string;
-  // true tras intentar enviar sin motivo: se resalta en rojo.
-  invalido: boolean;
-  referencia: React.RefObject<HTMLTextAreaElement | null>;
-  onChange: (valor: string) => void;
-}) {
-  return (
-    <label className="span-two">
-      <span>{etiqueta} *<b className="campo-obligatorio">Obligatorio</b></span>
-      {/* El ejemplo va debajo, no como texto dentro del campo: ahí parecía un motivo ya escrito. */}
-      <textarea ref={referencia} required rows={3} value={valor} onChange={(e) => onChange(e.target.value)} aria-invalid={invalido} placeholder="Escribe aquí el motivo" />
-      <small className={`campo-ayuda${invalido ? " error" : ""}`}>{invalido ? "Este campo está vacío: escribe el motivo para poder continuar." : ayuda}</small>
-    </label>
-  );
-}
-
-export function SolicitarEdicionModal({ solicitud, empleado, diasFestivos, actualizando, error, onClose, onConfirm }: {
+export function SolicitarEdicionModal({ solicitud, empleado, diasFestivos, actualizando, error, propia, onClose, onConfirm }: {
   solicitud: SolicitudAusencia;
   empleado: Empleado | undefined;
   diasFestivos: DiaFestivo[];
   actualizando: boolean;
   // Error de la última operación: el aviso general queda oculto tras el modal.
   error?: string | null;
+  // true: la edita su propio empleado; false: el administrador en su nombre.
+  propia: boolean;
   onClose: () => void;
-  onConfirm: (propuesta: Periodo & { motivo: string }) => Promise<boolean>;
+  // "aplicada": el cambio ya quedó en la solicitud; "pendiente": espera al administrador.
+  onConfirm: (propuesta: Periodo & { motivo: string }) => Promise<ResultadoEdicion | null>;
 }) {
   const reintegroActual = solicitud.fechaReintegro ?? siguienteDiaHabil(solicitud.fechaFin, empleado?.diaDescanso, diasFestivos, empleado?.sedeId);
   const [periodo, setPeriodo] = useState<Periodo>({ fechaInicio: solicitud.fechaInicio, fechaFin: solicitud.fechaFin, fechaReintegro: reintegroActual });
   const [motivo, setMotivo] = useState("");
   const [intentado, setIntentado] = useState(false);
   const [rechazado, setRechazado] = useState(false);
-  const motivoRef = useRef<HTMLTextAreaElement>(null);
+  const [resultado, setResultado] = useState<ResultadoEdicion | null>(null);
+  const motivoRef = useRef<HTMLElement>(null);
 
   const sinCambios = periodo.fechaInicio === solicitud.fechaInicio && periodo.fechaFin === solicitud.fechaFin && periodo.fechaReintegro === reintegroActual;
   const faltaFechas = faltaEnPeriodo(periodo) ?? (sinCambios ? "Cambia al menos una fecha del periodo" : null);
   const sinMotivo = !motivo.trim();
   const diasNuevos = faltaFechas ? 0 : diasVacaciones(periodo.fechaInicio, periodo.fechaFin, empleado?.diaDescanso, diasFestivos, empleado?.sedeId);
+  // Se anticipa qué pasará al enviar: de inmediato o con revisión (033).
+  const destino = destinoEdicion(solicitud, periodo.fechaInicio);
 
   const enviar = async (evento: React.FormEvent<HTMLFormElement>) => {
     evento.preventDefault();
@@ -115,30 +90,64 @@ export function SolicitarEdicionModal({ solicitud, empleado, diasFestivos, actua
       else motivoRef.current?.focus();
       return;
     }
-    if (await onConfirm({ ...periodo, motivo })) onClose();
+    // No se cierra al terminar: se muestra qué pasó con el cambio.
+    const respuesta = await onConfirm({ ...periodo, motivo });
+    if (respuesta) setResultado(respuesta);
     else setRechazado(true);
   };
+
+  if (resultado) {
+    const aplicada = resultado === "aplicada";
+    return (
+      <div className="modal-backdrop" role="presentation" onMouseDown={(evento) => { if (evento.target === evento.currentTarget) onClose(); }}>
+        <div className="form-modal" role="dialog" aria-modal="true" aria-labelledby="titulo-resultado-edicion">
+          <header>
+            <div className="form-title-with-icon"><span className={`icon-tile ${aplicada ? "green" : "amber"}`}>{aplicada ? <CircleCheck size={18} /> : <Clock size={18} />}</span><div><span className="eyebrow">{solicitud.nombreEmpleado}</span><h2 id="titulo-resultado-edicion">{aplicada ? (propia ? "Listo: tus fechas ya cambiaron" : "Listo: las fechas ya cambiaron") : "El cambio quedó en revisión"}</h2></div></div>
+            <button className="icon-button" type="button" onClick={onClose} aria-label="Cerrar" title="Cerrar"><X size={19} /></button>
+          </header>
+          <div className={`resultado-edicion ${aplicada ? "aplicada" : "revision"}`} role="status">
+            <div className="antes"><span>{aplicada ? "Antes" : "Fechas vigentes"}</span><strong>{textoPeriodo(solicitud)}</strong></div>
+            <ArrowRight size={18} aria-hidden />
+            <div className="ahora"><span>{aplicada ? "Ahora" : "Cambio pedido (aún sin aplicar)"}</span><strong>{textoPeriodo({ ...periodo, dias: diasNuevos })}</strong></div>
+          </div>
+          {aplicada
+            ? <p>El cambio ya está guardado y se ve en la tabla de solicitudes y en el calendario. La revisión de la solicitud continúa con las fechas nuevas, y {propia ? "recibirás" : "el empleado recibirá"} un correo como constancia.</p>
+            : <p><strong>Todavía no se aplica.</strong> Lo debe revisar el administrador{destino.directa ? "" : ` porque ${destino.razon}`}. Mientras tanto la solicitud conserva sus fechas vigentes y en la tabla aparece como «Cambio en revisión». {propia ? "Recibirás" : "El empleado recibirá"} un correo cuando se aplique o se rechace.</p>}
+          <footer>
+            <button className="primary-button" type="button" onClick={onClose} title="Cerrar">Entendido</button>
+          </footer>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(evento) => { if (evento.target === evento.currentTarget) onClose(); }}>
       <form className="form-modal" onSubmit={enviar} noValidate>
         <header>
-          <div className="form-title-with-icon"><span className="icon-tile amber"><Pencil size={18} /></span><div><span className="eyebrow">{solicitud.nombreEmpleado}</span><h2>Solicitar edición</h2></div></div>
+          <div className="form-title-with-icon"><span className="icon-tile amber"><Pencil size={18} /></span><div><span className="eyebrow">{solicitud.nombreEmpleado}</span><h2>Editar fechas de la solicitud</h2></div></div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Cerrar" title="Cerrar"><X size={19} /></button>
         </header>
-        <p className="empty-note" style={{ marginBottom: 14 }}>Periodo actual: <strong>{textoPeriodo(solicitud)}</strong>. Para pedir el cambio necesitas <strong>dos cosas</strong>: las fechas nuevas y el motivo. El administrador lo revisará y hará el cambio.</p>
+        <p className="empty-note" style={{ marginBottom: 10 }}>Periodo actual: <strong>{textoPeriodo(solicitud)}</strong>. Necesitas <strong>dos cosas</strong>: las fechas nuevas y el motivo.</p>
+        <p className={`aviso-destino ${destino.directa ? "directa" : "revision"}`} role="status">
+          {destino.directa ? <CircleCheck size={15} aria-hidden /> : <Clock size={15} aria-hidden />}
+          <span>{destino.directa
+            ? <><strong>El cambio se aplica de inmediato.</strong> La solicitud aún no ha sido revisada, así que no necesita autorización previa.</>
+            : <><strong>El cambio pasará por revisión del administrador</strong> antes de aplicarse, porque {destino.razon}.</>}</span>
+        </p>
         <div className="form-grid two-columns">
           <CamposPeriodo periodo={periodo} empleado={empleado} diasFestivos={diasFestivos} onChange={(cambios) => setPeriodo((actual) => ({ ...actual, ...cambios }))} />
           <div className="field-slot"><span style={{ display: "block", marginBottom: 6, color: "var(--muted)", fontSize: 12, fontWeight: 650 }}>Días del nuevo periodo</span><strong>{sinCambios ? "Sin cambios todavía" : faltaFechas ? "—" : `${diasNuevos} día(s)`}</strong></div>
-          <CampoMotivo etiqueta="Motivo de la edición" ayuda="Ejemplo: me equivoqué en la fecha final, regreso el lunes 19." valor={motivo} invalido={intentado && sinMotivo} referencia={motivoRef} onChange={setMotivo} />
+          <CampoMotivo className="span-two" etiqueta="Motivo de la edición" ayuda="Ejemplo: me equivoqué en la fecha final, regreso el lunes 19." valor={motivo} invalido={intentado && sinMotivo} campoRef={motivoRef} onChange={setMotivo} />
         </div>
         <Requisitos resaltar={intentado} items={[
           { listo: !faltaFechas, texto: faltaFechas ?? `Fechas nuevas: ${textoPeriodo(periodo)}` },
           { listo: !sinMotivo, texto: sinMotivo ? "Escribe el motivo de la edición" : "Motivo escrito" },
         ]} />
-        {rechazado && <p className="inline-alert error" role="alert" style={{ margin: "14px 0 0" }}>{error || "No se pudo enviar la solicitud de edición. Inténtalo de nuevo."}</p>}
+        {rechazado && <p className="inline-alert error" role="alert" style={{ margin: "14px 0 0" }}>{error || "No se pudo guardar el cambio de fechas. Inténtalo de nuevo."}</p>}
         <footer>
           <button className="secondary-button" type="button" onClick={onClose} title="Cancelar">Cancelar</button>
-          <button className="primary-button" type="submit" disabled={actualizando} title="Enviar solicitud de edición">{actualizando ? "Enviando…" : "Enviar solicitud de edición"}</button>
+          <button className="primary-button" type="submit" disabled={actualizando} title={destino.directa ? "Guardar las fechas nuevas" : "Enviar el cambio a revisión"}>{actualizando ? "Guardando…" : destino.directa ? "Guardar fechas nuevas" : "Enviar a revisión"}</button>
         </footer>
       </form>
     </div>
@@ -207,7 +216,7 @@ export function AtenderEdicionModal({ edicion, solicitud, empleado, diasFestivos
   const [motivo, setMotivo] = useState("");
   const [intentado, setIntentado] = useState(false);
   const [rechazado, setRechazado] = useState(false);
-  const motivoRef = useRef<HTMLTextAreaElement>(null);
+  const motivoRef = useRef<HTMLElement>(null);
   const faltaFechas = faltaEnPeriodo(periodo);
   const diasNuevos = faltaFechas ? 0 : diasVacaciones(periodo.fechaInicio, periodo.fechaFin, empleado?.diaDescanso, diasFestivos, empleado?.sedeId);
   const ajustada = periodo.fechaInicio !== edicion.propuesta.fechaInicio || periodo.fechaFin !== edicion.propuesta.fechaFin;
@@ -250,7 +259,7 @@ export function AtenderEdicionModal({ edicion, solicitud, empleado, diasFestivos
         <div className="form-grid two-columns">
           <CamposPeriodo periodo={periodo} empleado={empleado} diasFestivos={diasFestivos} onChange={(cambios) => setPeriodo((actual) => ({ ...actual, ...cambios }))} />
           <div className="field-slot"><span style={{ display: "block", marginBottom: 6, color: "var(--muted)", fontSize: 12, fontWeight: 650 }}>Días del nuevo periodo</span><strong>{faltaFechas ? "—" : `${diasNuevos} día(s)${ajustada ? " · ajustado por ti" : ""}`}</strong></div>
-          <CampoMotivo etiqueta="Motivo de la edición o del rechazo" ayuda="Se envía al empleado. Ejemplo: se corrige la fecha final como lo solicitó." valor={motivo} invalido={intentado && sinMotivo} referencia={motivoRef} onChange={setMotivo} />
+          <CampoMotivo className="span-two" etiqueta="Motivo de la edición o del rechazo"ayuda="Se envía al empleado. Ejemplo: se corrige la fecha final como lo solicitó." valor={motivo} invalido={intentado && sinMotivo} campoRef={motivoRef} onChange={setMotivo} />
         </div>
         <Requisitos resaltar={intentado} items={[
           { listo: !faltaFechas, texto: faltaFechas ?? `Periodo a aplicar: ${textoPeriodo(periodo)}` },

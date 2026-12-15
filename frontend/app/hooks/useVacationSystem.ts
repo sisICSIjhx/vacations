@@ -10,6 +10,7 @@ import { cambiosDemo, filtrarHistorial, historialSolicitudExistente, puedeVerEve
 import { consultarHistorialRemoto } from "../lib/consultarHistorial";
 import { cambioSaldo, validarAjusteSaldo } from "../lib/ajusteSaldo";
 import { mensajeUsoDerecho, usoDiasPorDerecho } from "../lib/proyeccionSaldo";
+import { destinoEdicion, type ResultadoEdicion } from "../lib/edicionDirecta";
 import type {
   Catalogo,
   DatosVacaciones,
@@ -118,6 +119,21 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
     const db = supabase.schema("vacaciones");
     const desde = `${anio}-01-01`;
     const hasta = `${anio}-12-31`;
+    // Las solicitudes no dependen del año del calendario: RRHH y Mesa Directiva
+    // deben ver también las de años siguientes (p. ej. 2027) para revisarlas.
+    // La vista trae una fila por día y PostgREST corta cada respuesta en su
+    // límite de filas, así que se lee por páginas hasta agotar los resultados.
+    const leerDiasSolicitudes = async () => {
+      const filas: Record<string, unknown>[] = [];
+      for (;;) {
+        const { data, error: errorPagina } = await db.from("v_dias_solicitud_calendario").select("*")
+          .order("solicitud_ausencia_id").order("fecha_calendario")
+          .range(filas.length, filas.length + 999);
+        if (errorPagina) return { data: null, error: errorPagina };
+        if (!data?.length) return { data: filas, error: null };
+        filas.push(...data);
+      }
+    };
 
     const [
       empleadosResultado,
@@ -133,10 +149,9 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
     ] = await Promise.all([
       db.from("empleados").select("*").is("eliminado_en", null).order("nombre_completo"),
       db.from("v_saldo_vacaciones_empleado").select("*").eq("anio_asignacion", anio),
-      // Todos los días de las solicitudes que tocan el año, aunque crucen a otro
-      // (22 dic – 4 ene): "Días solicitados" es el total del periodo, igual que
-      // el aviso de WhatsApp. Filtrar por fecha_calendario cortaba los de enero.
-      db.from("v_dias_solicitud_calendario").select("*").lte("fecha_inicio", hasta).gte("fecha_fin", desde),
+      // Todos los días de cada solicitud, aunque crucen de año (22 dic – 4 ene):
+      // "Días solicitados" es el total del periodo, igual que el aviso de WhatsApp.
+      leerDiasSolicitudes(),
       // Los festivos anuales (019) de cualquier año más los de una sola fecha del año.
       db.from("dias_festivos").select("*").is("eliminado_en", null).or(`repeticion.neq.ninguna,and(fecha.gte.${desde},fecha.lte.${hasta})`).order("fecha"),
       db.from("sedes").select("id,codigo,nombre").eq("activo", true).is("eliminado_en", null).order("nombre"),
@@ -146,7 +161,7 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
       // RLS: cada quien ve las ediciones de las solicitudes que puede ver (017)
       db.from("solicitudes_edicion").select("*").order("solicitado_en", { ascending: false }),
       // Motivo de los días cancelados (022); la vista de días no lo incluye.
-      db.from("solicitudes_ausencia").select("id,motivo_cancelacion,cancelado_por_nombre,cancelado_en").not("motivo_cancelacion", "is", null).lte("fecha_inicio", hasta).gte("fecha_fin", desde),
+      db.from("solicitudes_ausencia").select("id,motivo_cancelacion,cancelado_por_nombre,cancelado_en").not("motivo_cancelacion", "is", null),
     ]);
 
     const resultados = [
@@ -938,29 +953,43 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
   // ---- Solicitudes de edicion (017) ----
   // El empleado (o el administrador en su nombre) pide el cambio; solo el
   // administrador lo aplica (pudiendo ajustar las fechas) o lo rechaza.
-  const solicitarEdicion = useCallback(async (solicitudId: string, propuesta: { fechaInicio: string; fechaFin: string; fechaReintegro: string; motivo: string }) => {
+  const solicitarEdicion = useCallback(async (solicitudId: string, propuesta: { fechaInicio: string; fechaFin: string; fechaReintegro: string; motivo: string }): Promise<ResultadoEdicion | null> => {
     setActualizando(true);
     setError(null);
     const supabase = obtenerSupabase();
     if (!supabase) {
       const solicitud = datos.solicitudes.find((item) => item.id === solicitudId);
+      // Misma regla que la RPC (033): sin revisar y sin acortar la anticipación, se aplica de inmediato.
+      const directa = Boolean(solicitud) && destinoEdicion(solicitud!, propuesta.fechaInicio).directa;
+      const empleado = datos.empleados.find((item) => item.id === solicitud?.empleadoId);
+      const dias = diasVacaciones(propuesta.fechaInicio, propuesta.fechaFin, empleado?.diaDescanso, datos.diasFestivos, empleado?.sedeId);
+      const ahora = new Date().toISOString();
+      const nuevo = { fechaInicio: propuesta.fechaInicio, fechaFin: propuesta.fechaFin, fechaReintegro: propuesta.fechaReintegro || undefined };
       setDatos((actual) => ({
         ...actual,
+        solicitudes: directa ? actual.solicitudes.map((item) => item.id === solicitudId ? { ...item, ...nuevo, dias } : item) : actual.solicitudes,
         ediciones: [{
           id: `ed-${Date.now()}`,
           solicitudId,
           empleadoId: solicitud?.empleadoId ?? "",
-          estado: "pendiente" as const,
+          estado: directa ? "aplicada" as const : "pendiente" as const,
           motivo: propuesta.motivo.trim(),
-          propuesta: { fechaInicio: propuesta.fechaInicio, fechaFin: propuesta.fechaFin, fechaReintegro: propuesta.fechaReintegro || undefined },
-          solicitadoEn: new Date().toISOString(),
+          propuesta: nuevo,
+          solicitadoEn: ahora,
           solicitadoPor: actorDemo,
+          ...(directa && solicitud ? {
+            respuesta: "Aplicada de inmediato: la solicitud aún no había sido revisada.",
+            resueltoPor: "Aplicación automática",
+            resueltoEn: ahora,
+            anterior: { fechaInicio: solicitud.fechaInicio, fechaFin: solicitud.fechaFin, fechaReintegro: solicitud.fechaReintegro, dias: solicitud.dias },
+            nuevo: { ...nuevo, dias },
+          } : {}),
         }, ...actual.ediciones],
       }));
       setActualizando(false);
-      return true;
+      return directa ? "aplicada" : "pendiente";
     }
-    const { error: rpcError } = await supabase.schema("vacaciones").rpc("solicitar_edicion_solicitud", {
+    const { data, error: rpcError } = await supabase.schema("vacaciones").rpc("solicitar_edicion_solicitud", {
       p_solicitud_id: solicitudId,
       p_motivo: propuesta.motivo,
       p_fecha_inicio: propuesta.fechaInicio,
@@ -970,8 +999,10 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
     if (rpcError) setError(rpcError.message);
     else await cargarDesdeSupabase();
     setActualizando(false);
-    return !rpcError;
-  }, [cargarDesdeSupabase, setDatos, actorDemo, datos.solicitudes]);
+    if (rpcError) return null;
+    // La RPC devuelve la edición: "aplicada" si el cambio ya quedó en la solicitud.
+    return (data as { estado?: string } | null)?.estado === "aplicada" ? "aplicada" : "pendiente";
+  }, [cargarDesdeSupabase, setDatos, actorDemo, datos.solicitudes, datos.empleados, datos.diasFestivos]);
 
   const aplicarEdicion = useCallback(async (edicionId: string, formulario: SolicitudFormulario, motivo: string) => {
     setActualizando(true);

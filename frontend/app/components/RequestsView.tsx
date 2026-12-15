@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { format, parseISO } from "date-fns";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { differenceInCalendarDays, format, parseISO } from "date-fns";
 import { es } from "date-fns/locale";
 import { CalendarPlus, Check, CircleX, Clock, Download, Eye, FileSpreadsheet, FileText, MessageSquare, Pencil, Plus, Search, Trash2, TriangleAlert, Undo2, X } from "lucide-react";
 import { PanelHistorial } from "./HistoryView";
@@ -14,7 +14,9 @@ import { siguienteDiaHabil } from "../lib/diaHabil";
 import { AvisoSinAnticipacion, PanelExtemporaneo, reglasAnticipacion } from "./RegistroExtemporaneo";
 import { ANTICIPACION_MINIMA_DIAS, diasDeAnticipacion } from "../lib/anticipacion";
 import { ResumenSolicitud } from "./ResumenSolicitud";
-import { AtenderEdicionModal, EliminarSolicitudModal, SolicitarEdicionModal } from "./EdicionSolicitud";
+import { AtenderEdicionModal, EliminarSolicitudModal, SolicitarEdicionModal, textoPeriodo } from "./EdicionSolicitud";
+import { hoyEnMexico, type ResultadoEdicion } from "../lib/edicionDirecta";
+import { CampoMotivo } from "./CampoMotivo";
 import type {
   DatosVacaciones,
   DecisionRevision,
@@ -47,7 +49,7 @@ interface RequestsViewProps {
   // Error de la última operación, para mostrarlo dentro del modal abierto.
   error?: string | null;
   // Flujo de edicion (017): el empleado la pide; el administrador la aplica o rechaza.
-  onSolicitarEdicion: (solicitudId: string, propuesta: { fechaInicio: string; fechaFin: string; fechaReintegro: string; motivo: string }) => Promise<boolean>;
+  onSolicitarEdicion: (solicitudId: string, propuesta: { fechaInicio: string; fechaFin: string; fechaReintegro: string; motivo: string }) => Promise<ResultadoEdicion | null>;
   onAplicarEdicion?: (edicionId: string, formulario: SolicitudFormulario, motivo: string) => Promise<boolean>;
   onRechazarEdicion?: (edicionId: string, motivo: string) => Promise<boolean>;
 }
@@ -129,8 +131,28 @@ function etapaRevisable(perfil: PerfilUsuario | null, solicitud: SolicitudAusenc
   return null;
 }
 
-function DecisionModal({ solicitud, etapa, decision, onClose, onConfirm, actualizando }: {
+// Días que se sigue mostrando junto al periodo una edición ya resuelta.
+const DIAS_NOTA_EDICION = 7;
+
+// Último movimiento de edición de la solicitud, a la vista junto al periodo:
+// quien pidió el cambio ve ahí mismo si ya se aplicó, sigue en revisión o no
+// procedió, sin tener que abrir el detalle.
+function NotaEdicion({ edicion, hoy }: { edicion?: EdicionSolicitud; hoy: string }) {
+  if (!edicion) return null;
+  if (edicion.estado === "pendiente") {
+    return <span className="period-note revision" title={`Lo revisará el administrador. Motivo: ${edicion.motivo}`}>✏️ Cambio en revisión: {textoPeriodo(edicion.propuesta)}</span>;
+  }
+  if (!edicion.resueltoEn || differenceInCalendarDays(parseISO(hoy), parseISO(edicion.resueltoEn)) > DIAS_NOTA_EDICION) return null;
+  if (edicion.estado === "aplicada") {
+    return <span className="period-note aplicada" title={edicion.respuesta}>✓ Fechas actualizadas{edicion.anterior ? ` · antes ${textoPeriodo({ fechaInicio: edicion.anterior.fechaInicio, fechaFin: edicion.anterior.fechaFin })}` : ""}</span>;
+  }
+  return <span className="period-note rechazada" title={edicion.respuesta}>✕ Cambio de fechas no aplicado{edicion.respuesta ? `: ${edicion.respuesta}` : ""}</span>;
+}
+
+function DecisionModal({ solicitud, etapa, decision, edicionPendiente, onClose, onConfirm, actualizando }: {
   solicitud: SolicitudAusencia;
+  // Cambio de fechas que espera al administrador: quien revisa debe saberlo.
+  edicionPendiente?: EdicionSolicitud;
   etapa: EtapaAccionable;
   decision: DecisionRevision;
   onClose: () => void;
@@ -146,9 +168,18 @@ function DecisionModal({ solicitud, etapa, decision, onClose, onConfirm, actuali
   const bloqueadaPorAnticipacion = revisarAnticipacion && (diasAnticipacion === null || anticipacionInsuficiente) && !urgente && !extemporanea;
   // El motivo del rechazo se envía al empleado por correo; la base de datos también lo exige.
   const faltaMotivo = decision === "rechazado" && comentario.trim() === "";
+  const [intentado, setIntentado] = useState(false);
+  const motivoRef = useRef<HTMLElement>(null);
+  const confirmar = (evento: React.FormEvent) => {
+    evento.preventDefault();
+    if (actualizando || bloqueadaPorAnticipacion) return;
+    // Sin motivo no se deshabilita el botón: se señala el campo que falta.
+    if (faltaMotivo) { setIntentado(true); motivoRef.current?.focus(); return; }
+    void onConfirm(comentario);
+  };
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(evento) => { if (evento.target === evento.currentTarget) onClose(); }}>
-      <form className="form-modal" onSubmit={(evento) => { evento.preventDefault(); if (!actualizando && !faltaMotivo && !bloqueadaPorAnticipacion) void onConfirm(comentario); }}>
+      <form className="form-modal" onSubmit={confirmar} noValidate>
         <header>
           <div className="form-title-with-icon">
             <span className={`icon-tile ${decision === "aprobado" ? "green" : "red"}`}>{decision === "aprobado" ? <Check size={18} /> : <CircleX size={18} />}</span>
@@ -170,6 +201,11 @@ function DecisionModal({ solicitud, etapa, decision, onClose, onConfirm, actuali
             <strong>Registro extemporáneo.</strong> La capturó un administrador fuera de plazo{solicitud.fechaSolicitud ? ` (solicitada el ${format(parseISO(solicitud.fechaSolicitud), "d MMM yyyy", { locale: es })})` : ""}, por lo que puede aprobarse aunque no cumpla los {ANTICIPACION_MINIMA_DIAS} días de anticipación.
           </div>
         )}
+        {edicionPendiente && (
+          <div className="inline-alert" style={{ background: "var(--amber-soft)", borderColor: "color-mix(in srgb, var(--amber) 45%, transparent)", color: "inherit" }}>
+            <strong>✏️ Hay un cambio de fechas en revisión:</strong> se pidió {textoPeriodo(edicionPendiente.propuesta)} y el administrador aún no lo aplica. {decision === "aprobado" ? "Si apruebas ahora, la solicitud avanza con las fechas actuales." : "El cambio se cerrará al rechazar la solicitud."}
+          </div>
+        )}
         {bloqueadaPorAnticipacion && (
           <div className="inline-alert error">
             <TriangleAlert size={15} /> <strong>No se puede aprobar:</strong>{" "}
@@ -179,11 +215,13 @@ function DecisionModal({ solicitud, etapa, decision, onClose, onConfirm, actuali
           </div>
         )}
         <div className="form-grid">
-          <label><span>{decision === "rechazado" ? "Motivo del rechazo (obligatorio, se enviará al empleado por correo)" : "Comentario (opcional)"}</span><textarea rows={3} required={decision === "rechazado"} value={comentario} onChange={(e) => setComentario(e.target.value)} placeholder={decision === "aprobado" ? "Notas para la siguiente etapa" : "Explica por qué se rechaza"} /></label>
+          {decision === "rechazado"
+            ? <CampoMotivo etiqueta="Motivo del rechazo" ayuda="Se enviará al empleado por correo: explica por qué se rechaza." valor={comentario} invalido={intentado && faltaMotivo} campoRef={motivoRef} onChange={setComentario} />
+            : <label><span>Comentario (opcional)</span><textarea rows={3} value={comentario} onChange={(e) => setComentario(e.target.value)} placeholder="Notas para la siguiente etapa" /></label>}
         </div>
         <footer>
           <button className="secondary-button" type="button" onClick={onClose} title="Cancelar">Cancelar</button>
-          <button className={decision === "aprobado" ? "primary-button" : "primary-button danger-button"} type="submit" disabled={actualizando || faltaMotivo || bloqueadaPorAnticipacion} title={actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}>{actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}</button>
+          <button className={decision === "aprobado" ? "primary-button" : "primary-button danger-button"} type="submit" disabled={actualizando || bloqueadaPorAnticipacion} title={actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}>{actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}</button>
         </footer>
       </form>
     </div>
@@ -200,9 +238,17 @@ function CancelarDiasModal({ solicitud, onClose, onConfirm, actualizando }: {
 }) {
   const [motivo, setMotivo] = useState("");
   const faltaMotivo = motivo.trim() === "";
+  const [intentado, setIntentado] = useState(false);
+  const motivoRef = useRef<HTMLElement>(null);
+  const confirmar = (evento: React.FormEvent) => {
+    evento.preventDefault();
+    if (actualizando) return;
+    if (faltaMotivo) { setIntentado(true); motivoRef.current?.focus(); return; }
+    void onConfirm(motivo);
+  };
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(evento) => { if (evento.target === evento.currentTarget) onClose(); }}>
-      <form className="form-modal" onSubmit={(evento) => { evento.preventDefault(); if (!faltaMotivo) void onConfirm(motivo); }}>
+      <form className="form-modal" onSubmit={confirmar} noValidate>
         <header>
           <div className="form-title-with-icon">
             <span className="icon-tile red"><Undo2 size={18} /></span>
@@ -217,11 +263,11 @@ function CancelarDiasModal({ solicitud, onClose, onConfirm, actualizando }: {
           La solicitud se conservará en el historial como <strong>cancelada</strong> y se reintegrarán {solicitud.dias} día(s) a su saldo disponible. El empleado recibirá un correo con el motivo como constancia.
         </div>
         <div className="form-grid">
-          <label><span>Motivo de la cancelación (obligatorio, se enviará al empleado por correo)</span><textarea rows={3} required value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Explica por qué no se utilizó el periodo vacacional" /></label>
+          <CampoMotivo etiqueta="Motivo de la cancelación" ayuda="Se enviará al empleado por correo: explica por qué no se utilizó el periodo vacacional." valor={motivo} invalido={intentado && faltaMotivo} campoRef={motivoRef} onChange={setMotivo} />
         </div>
         <footer>
           <button className="secondary-button" type="button" onClick={onClose} title="Volver">Volver</button>
-          <button className="primary-button danger-button" type="submit" disabled={actualizando || faltaMotivo} title={actualizando ? "Guardando…" : "Cancelar días y reintegrar"}>{actualizando ? "Guardando…" : "Cancelar días y reintegrar"}</button>
+          <button className="primary-button danger-button" type="submit" disabled={actualizando} title={actualizando ? "Guardando…" : "Cancelar días y reintegrar"}>{actualizando ? "Guardando…" : "Cancelar días y reintegrar"}</button>
         </footer>
       </form>
     </div>
@@ -241,14 +287,33 @@ function EditorComentarioRevision({ revision, actualizando, onCancel, onSave }: 
   const esRechazo = revision.decision === "rechazado";
   const sinMotivo = motivo.trim() === "";
   const sinCambios = comentario.trim() === (revision.comentario ?? "").trim();
+  const rechazoVacio = esRechazo && comentario.trim() === "";
+  const [intentado, setIntentado] = useState(false);
+  const comentarioRef = useRef<HTMLTextAreaElement>(null);
+  const motivoRef = useRef<HTMLElement>(null);
+  const [avisoComentario, setAvisoComentario] = useState(false);
+  const faltaComentario = rechazoVacio ? "Un rechazo no puede quedar sin motivo: corrige el texto en lugar de borrarlo." : sinCambios ? "El comentario sigue igual: cambia el texto para poder guardarlo." : null;
+  // Los botones no se deshabilitan por datos faltantes: se señala qué falta.
+  const pedirMotivo = () => { setIntentado(true); motivoRef.current?.focus(); };
+  const guardar = () => {
+    if (faltaComentario) { setAvisoComentario(true); comentarioRef.current?.focus(); return; }
+    if (sinMotivo) { pedirMotivo(); return; }
+    void onSave(comentario, motivo);
+  };
+  // Quitar solo necesita el motivo del cambio.
+  const quitar = () => {
+    if (sinMotivo) { pedirMotivo(); return; }
+    void onSave("", motivo);
+  };
   return (
     <div className="form-grid" style={{ marginTop: 8 }}>
-      <label><span>{esRechazo ? "Motivo del rechazo (obligatorio)" : "Comentario (déjalo vacío para quitarlo)"}</span><textarea rows={3} value={comentario} onChange={(e) => setComentario(e.target.value)} /></label>
-      <label><span>Motivo del cambio (obligatorio, queda en el historial)</span><input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Por qué se corrige o quita el comentario" /></label>
+      <label><span>{esRechazo ? "Motivo del rechazo (obligatorio)" : "Comentario (déjalo vacío para quitarlo)"}</span><textarea ref={comentarioRef} rows={3} value={comentario} onChange={(e) => setComentario(e.target.value)} /></label>
+      <CampoMotivo unaLinea etiqueta="Motivo del cambio" ayuda="Queda en el historial: por qué se corrige o quita el comentario." valor={motivo} invalido={intentado && sinMotivo} campoRef={motivoRef} onChange={setMotivo} />
+      {avisoComentario && faltaComentario && <p className="inline-alert error" role="alert" style={{ margin: 0 }}>{faltaComentario}</p>}
       <div className="row-actions" style={{ justifyContent: "flex-end" }}>
         <button className="secondary-button" type="button" onClick={onCancel} title="Cancelar">Cancelar</button>
-        {!esRechazo && revision.comentario && <button className="secondary-button danger-text" type="button" disabled={actualizando || sinMotivo} onClick={() => void onSave("", motivo)} title={sinMotivo ? "Indica el motivo del cambio" : "Quitar el comentario"}><Trash2 size={15} />Quitar comentario</button>}
-        <button className="primary-button" type="button" disabled={actualizando || sinMotivo || sinCambios || (esRechazo && comentario.trim() === "")} onClick={() => void onSave(comentario, motivo)} title={actualizando ? "Guardando…" : "Guardar comentario"}>{actualizando ? "Guardando…" : "Guardar"}</button>
+        {!esRechazo && revision.comentario && <button className="secondary-button danger-text" type="button" disabled={actualizando} onClick={quitar} title="Quitar el comentario"><Trash2 size={15} />Quitar comentario</button>}
+        <button className="primary-button" type="button" disabled={actualizando} onClick={guardar} title={actualizando ? "Guardando…" : "Guardar comentario"}>{actualizando ? "Guardando…" : "Guardar"}</button>
       </div>
     </div>
   );
@@ -338,6 +403,7 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
   const [edicionActiva, setEdicionActiva] = useState<{ solicitud: SolicitudAusencia; edicion?: EdicionSolicitud } | null>(null);
   const [cancelacionActiva, setCancelacionActiva] = useState<SolicitudAusencia | null>(null);
   const [eliminacionActiva, setEliminacionActiva] = useState<SolicitudAusencia | null>(null);
+  const [hoy] = useState(() => hoyEnMexico());
   const [exportando, setExportando] = useState<"excel" | "pdf" | null>(null);
   const [errorExportacion, setErrorExportacion] = useState<string | null>(null);
 
@@ -515,7 +581,7 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
                   <tr key={solicitud.id} className="row-clickable" onDoubleClick={() => setDetalleActivo(solicitud)} title="Doble clic para ver detalle">
                     <td><div className="person-cell"><span className="avatar small" style={{ background: solicitud.colorEmpleado }}>{solicitud.nombreEmpleado.split(" ").slice(0, 2).map((p) => p[0]).join("")}</span><strong>{solicitud.nombreEmpleado}</strong></div></td>
                     <td>{solicitud.fechaSolicitud ? format(parseISO(solicitud.fechaSolicitud), "d MMM yyyy", { locale: es }) : "—"}</td>
-                    <td><span className="period-chip">{format(parseISO(solicitud.fechaInicio), "d MMM", { locale: es })}<span className="arrow">→</span>{format(parseISO(solicitud.fechaFin), "d MMM yyyy", { locale: es })}</span></td>
+                    <td><span className="period-chip">{format(parseISO(solicitud.fechaInicio), "d MMM", { locale: es })}<span className="arrow">→</span>{format(parseISO(solicitud.fechaFin), "d MMM yyyy", { locale: es })}</span>{["planeada", "pendiente", "aprobada"].includes(solicitud.estado) && <NotaEdicion edicion={edicionPendiente ?? datos.ediciones.find((item) => item.solicitudId === solicitud.id)} hoy={hoy} />}</td>
                     <td><span className="count-badge" title={`${solicitud.dias} día(s) solicitados`}>{solicitud.dias}</span></td>
                     <td><span className="count-chip">{empleado?.saldo.diasTomados ?? 0} días</span></td>
                     <td><span className={`status-pill ${solicitud.estado}`} title={solicitud.cancelacion ? `Días reintegrados. Motivo: ${solicitud.cancelacion.motivo}` : undefined}>{textoEstado(solicitud)}</span>{urgente && <EtiquetaUrgente />}{edicionPendiente && <span className="status-pill pendiente" style={{ marginLeft: 6 }} title={`Edición solicitada: ${edicionPendiente.motivo}`}>✏️ Edición solicitada</span>}</td>
@@ -582,6 +648,7 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
           solicitud={decisionActiva.solicitud}
           etapa={decisionActiva.etapa}
           decision={decisionActiva.decision}
+          edicionPendiente={edicionPendienteDe(decisionActiva.solicitud.id)}
           actualizando={actualizando}
           onClose={() => setDecisionActiva(null)}
           onConfirm={confirmarDecision}
@@ -629,6 +696,7 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
           diasFestivos={datos.diasFestivos}
           actualizando={actualizando}
           error={error}
+          propia={esPropia(edicionActiva.solicitud)}
           onClose={() => setEdicionActiva(null)}
           onConfirm={(propuesta) => onSolicitarEdicion(edicionActiva.solicitud.id, propuesta)}
         />
