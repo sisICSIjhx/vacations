@@ -10,7 +10,7 @@ import { descargarExcel, descargarPdf } from "../lib/exportarTabla";
 import { historialSolicitudExistente, type ConsultarHistorial } from "../lib/historial";
 import { Select } from "./Select";
 import { separarUrgencia } from "../lib/urgente";
-import { siguienteDiaHabil } from "../lib/diaHabil";
+import { diasVacaciones, siguienteDiaHabil } from "../lib/diaHabil";
 import { AvisoSinAnticipacion, PanelExtemporaneo, reglasAnticipacion } from "./RegistroExtemporaneo";
 import { ANTICIPACION_MINIMA_DIAS, diasDeAnticipacion } from "../lib/anticipacion";
 import { ResumenSolicitud } from "./ResumenSolicitud";
@@ -30,6 +30,7 @@ import type {
 } from "../types";
 
 type EtapaAccionable = Exclude<EtapaAprobacion, "aprobada" | "rechazada">;
+type Periodo = { fechaInicio: string; fechaFin: string };
 
 interface RequestsViewProps {
   consultarHistorial: ConsultarHistorial;
@@ -37,7 +38,7 @@ interface RequestsViewProps {
   perfil: PerfilUsuario | null;
   actualizando: boolean;
   onCreate?: (formulario: SolicitudFormulario) => Promise<boolean>;
-  onRevisar: (id: string, etapa: EtapaAccionable, decision: DecisionRevision, comentario?: string) => Promise<boolean>;
+  onRevisar: (id: string, etapa: EtapaAccionable, decision: DecisionRevision, comentario?: string, periodo?: Periodo) => Promise<boolean>;
   onObtenerRevisiones: (id: string) => Promise<RevisionSolicitud[]>;
   // Solo administrador (030): corrige o quita el comentario de una revisión, con motivo.
   onEditarComentarioRevision?: (revision: RevisionSolicitud, comentario: string, motivo: string) => Promise<boolean>;
@@ -149,18 +150,26 @@ function NotaEdicion({ edicion, hoy }: { edicion?: EdicionSolicitud; hoy: string
   return <span className="period-note rechazada" title={edicion.respuesta}>✕ Cambio de fechas no aplicado{edicion.respuesta ? `: ${edicion.respuesta}` : ""}</span>;
 }
 
-function DecisionModal({ solicitud, etapa, decision, edicionPendiente, onClose, onConfirm, actualizando }: {
+function DecisionModal({ solicitud, etapa, decision, edicionPendiente, contarDias, onClose, onConfirm, actualizando }: {
   solicitud: SolicitudAusencia;
   // Cambio de fechas que espera al administrador: quien revisa debe saberlo.
   edicionPendiente?: EdicionSolicitud;
   etapa: EtapaAccionable;
   decision: DecisionRevision;
+  contarDias: (periodo: Periodo) => number;
   onClose: () => void;
-  onConfirm: (comentario: string) => Promise<boolean>;
+  onConfirm: (comentario: string, periodo?: Periodo) => Promise<boolean>;
   actualizando: boolean;
 }) {
   const [comentario, setComentario] = useState("");
-  const diasAnticipacion = diasDeAnticipacion(solicitud.fechaInicio, solicitud.fechaSolicitud);
+  // Aprobación parcial (034): RRHH o Mesa Directiva aprueban solo parte del periodo.
+  const permiteParcial = decision === "aprobado" && etapa !== "jefe_inmediato" && !edicionPendiente;
+  const [parcial, setParcial] = useState(false);
+  const [periodo, setPeriodo] = useState<Periodo>({ fechaInicio: solicitud.fechaInicio, fechaFin: solicitud.fechaFin });
+  const periodoInvalido = parcial && (!periodo.fechaInicio || !periodo.fechaFin || periodo.fechaFin < periodo.fechaInicio
+    || periodo.fechaInicio < solicitud.fechaInicio || periodo.fechaFin > solicitud.fechaFin);
+  const diasParciales = parcial && !periodoInvalido ? contarDias(periodo) : null;
+  const diasAnticipacion = diasDeAnticipacion(parcial && !periodoInvalido ? periodo.fechaInicio : solicitud.fechaInicio, solicitud.fechaSolicitud);
   const { urgente, texto: motivoEmpleado } = separarUrgencia(solicitud.comentarios);
   const revisarAnticipacion = etapa === "rrhh" && decision === "aprobado";
   const anticipacionInsuficiente = diasAnticipacion !== null && diasAnticipacion < ANTICIPACION_MINIMA_DIAS;
@@ -172,10 +181,10 @@ function DecisionModal({ solicitud, etapa, decision, edicionPendiente, onClose, 
   const motivoRef = useRef<HTMLElement>(null);
   const confirmar = (evento: React.FormEvent) => {
     evento.preventDefault();
-    if (actualizando || bloqueadaPorAnticipacion) return;
+    if (actualizando || bloqueadaPorAnticipacion || periodoInvalido) return;
     // Sin motivo no se deshabilita el botón: se señala el campo que falta.
     if (faltaMotivo) { setIntentado(true); motivoRef.current?.focus(); return; }
-    void onConfirm(comentario);
+    void onConfirm(comentario, parcial ? periodo : undefined);
   };
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(evento) => { if (evento.target === evento.currentTarget) onClose(); }}>
@@ -215,13 +224,33 @@ function DecisionModal({ solicitud, etapa, decision, edicionPendiente, onClose, 
           </div>
         )}
         <div className="form-grid">
+          {permiteParcial && (
+            <label className="option-card" aria-label="Aprobar solo una parte del periodo">
+              <div className="option-text">
+                <strong>Aprobar solo una parte del periodo</strong>
+                <small>Se aprueban y descuentan solo las fechas que elijas, dentro de las solicitadas. El recorte queda en el comentario de la revisión.</small>
+              </div>
+              <input type="checkbox" role="switch" className="switch" checked={parcial} onChange={(e) => setParcial(e.target.checked)} />
+            </label>
+          )}
+          {parcial && (
+            <>
+              <label><span>Aprobar desde</span><input type="date" min={solicitud.fechaInicio} max={periodo.fechaFin || solicitud.fechaFin} value={periodo.fechaInicio} onChange={(e) => setPeriodo((p) => ({ ...p, fechaInicio: e.target.value }))} /></label>
+              <label><span>Aprobar hasta</span><input type="date" min={periodo.fechaInicio || solicitud.fechaInicio} max={solicitud.fechaFin} value={periodo.fechaFin} onChange={(e) => setPeriodo((p) => ({ ...p, fechaFin: e.target.value }))} /></label>
+              <p className={periodoInvalido ? "inline-alert error" : "empty-note"} role="status">
+                {periodoInvalido
+                  ? "El periodo aprobado debe quedar dentro del solicitado y la fecha final no puede ser anterior a la de inicio."
+                  : `Se aprobarán ${diasParciales} de ${solicitud.dias} día(s).`}
+              </p>
+            </>
+          )}
           {decision === "rechazado"
             ? <CampoMotivo etiqueta="Motivo del rechazo" ayuda="Se enviará al empleado por correo: explica por qué se rechaza." valor={comentario} invalido={intentado && faltaMotivo} campoRef={motivoRef} onChange={setComentario} />
             : <label><span>Comentario (opcional)</span><textarea rows={3} value={comentario} onChange={(e) => setComentario(e.target.value)} placeholder="Notas para la siguiente etapa" /></label>}
         </div>
         <footer>
           <button className="secondary-button" type="button" onClick={onClose} title="Cancelar">Cancelar</button>
-          <button className={decision === "aprobado" ? "primary-button" : "primary-button danger-button"} type="submit" disabled={actualizando || bloqueadaPorAnticipacion} title={actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}>{actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}</button>
+          <button className={decision === "aprobado" ? "primary-button" : "primary-button danger-button"} type="submit" disabled={actualizando || bloqueadaPorAnticipacion || periodoInvalido} title={actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}>{actualizando ? "Guardando…" : decision === "aprobado" ? "Confirmar aprobación" : "Confirmar rechazo"}</button>
         </footer>
       </form>
     </div>
@@ -480,9 +509,9 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
     if (correcto) setCancelacionActiva(null);
     return correcto;
   };
-  const confirmarDecision = async (comentario: string) => {
+  const confirmarDecision = async (comentario: string, periodo?: Periodo) => {
     if (!decisionActiva) return false;
-    const correcto = await onRevisar(decisionActiva.solicitud.id, decisionActiva.etapa, decisionActiva.decision, comentario || undefined);
+    const correcto = await onRevisar(decisionActiva.solicitud.id, decisionActiva.etapa, decisionActiva.decision, comentario || undefined, periodo);
     if (correcto) setDecisionActiva(null);
     return correcto;
   };
@@ -649,6 +678,10 @@ export function RequestsView({ consultarHistorial, datos, perfil, actualizando, 
           etapa={decisionActiva.etapa}
           decision={decisionActiva.decision}
           edicionPendiente={edicionPendienteDe(decisionActiva.solicitud.id)}
+          contarDias={({ fechaInicio, fechaFin }) => {
+            const empleado = empleadoDe(decisionActiva.solicitud);
+            return diasVacaciones(fechaInicio, fechaFin, empleado?.diaDescanso, datos.diasFestivos, empleado?.sedeId);
+          }}
           actualizando={actualizando}
           onClose={() => setDecisionActiva(null)}
           onConfirm={confirmarDecision}

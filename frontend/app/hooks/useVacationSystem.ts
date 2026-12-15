@@ -536,15 +536,24 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
 
   const [revisionesDemo, setRevisionesDemo] = useState<Record<string, RevisionSolicitud[]>>(() => structuredClone(revisionesDemostracion));
 
-  const revisarSolicitud = useCallback(async (id: string, etapa: Exclude<EtapaAprobacion, "aprobada" | "rechazada">, decision: DecisionRevision, comentario?: string) => {
+  // periodo: aprobación parcial de RRHH/Mesa Directiva (034), dentro del periodo pedido.
+  const revisarSolicitud = useCallback(async (id: string, etapa: Exclude<EtapaAprobacion, "aprobada" | "rechazada">, decision: DecisionRevision, comentario?: string, periodo?: { fechaInicio: string; fechaFin: string }) => {
     setActualizando(true);
     setError(null);
-    const solicitud = datos.solicitudes.find((item) => item.id === id);
-    if (!solicitud) {
+    const original = datos.solicitudes.find((item) => item.id === id);
+    if (!original) {
       setError("La solicitud no existe.");
       setActualizando(false);
       return false;
     }
+    const empleadoSolicitud = datos.empleados.find((item) => item.id === original.empleadoId);
+    const recortada = periodo && (periodo.fechaInicio !== original.fechaInicio || periodo.fechaFin !== original.fechaFin);
+    const solicitud = recortada ? {
+      ...original,
+      ...periodo,
+      fechaReintegro: periodo.fechaFin === original.fechaFin ? original.fechaReintegro : undefined,
+      dias: diasVacaciones(periodo.fechaInicio, periodo.fechaFin, empleadoSolicitud?.diaDescanso, datos.diasFestivos, empleadoSolicitud?.sedeId),
+    } : original;
     if (solicitud.etapaAprobacion !== etapa) {
       setError(`La solicitud está en la etapa ${solicitud.etapaAprobacion} y no puede revisarse en ${etapa}. No se pueden saltar etapas.`);
       setActualizando(false);
@@ -581,6 +590,7 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
         ...actual,
         solicitudes: actual.solicitudes.map((item) => item.id === id ? {
           ...item,
+          ...(recortada ? { fechaInicio: solicitud.fechaInicio, fechaFin: solicitud.fechaFin, fechaReintegro: solicitud.fechaReintegro, dias: solicitud.dias } : {}),
           etapaAprobacion: etapaSiguiente,
           etapaRechazo: decision === "rechazado" ? etapa : item.etapaRechazo,
           estado: estadoResultante,
@@ -604,7 +614,7 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
           etapa,
           decision,
           estadoResultante,
-          comentario: comentario || undefined,
+          comentario: [recortada && `Aprobado parcialmente: del ${solicitud.fechaInicio} al ${solicitud.fechaFin} (se pidió del ${original.fechaInicio} al ${original.fechaFin}).`, comentario].filter(Boolean).join(" ") || undefined,
           nombreRevisor: actorDemo,
           creadoEn: new Date().toISOString(),
         }],
@@ -618,12 +628,13 @@ export function useVacationSystem(habilitado: boolean, anio: number, perfil: Per
       p_etapa: etapa,
       p_decision: decision,
       p_comentario: comentario || null,
+      ...(recortada ? { p_fecha_inicio: periodo.fechaInicio, p_fecha_fin: periodo.fechaFin } : {}),
     });
     if (rpcError) setError(rpcError.message);
     else await cargarDesdeSupabase();
     setActualizando(false);
     return !rpcError;
-  }, [cargarDesdeSupabase, setDatos, actorDemo, datos.empleados, datos.solicitudes]);
+  }, [cargarDesdeSupabase, setDatos, actorDemo, datos.empleados, datos.solicitudes, datos.diasFestivos]);
 
   const obtenerRevisiones = useCallback(async (solicitudId: string): Promise<RevisionSolicitud[]> => {
     const supabase = obtenerSupabase();
